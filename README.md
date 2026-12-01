@@ -1,40 +1,40 @@
 # AI-Powered Document Ingestion Pipeline
 
-An event-driven document ingestion service. Documents are uploaded through a FastAPI endpoint, queued on **Kafka**, and embedded by independent workers into a Chroma vector store. An **MCP server** gives LLM agents (Claude Desktop, Claude Code, any MCP client) tool access to the ingested documents, and a streaming RAG chat API answers questions with OpenAI or Claude.
+This service takes in documents, turns them into searchable chunks, and makes them available to people through a chat API and to LLM agents through an MCP server.
 
-```
-                 POST /documents                 documents.uploaded
-  client ──────────────────────────▶ FastAPI ───────────────────────▶ Kafka
-                 202 + doc_id           │                               │
-                                        │ status: queued                │ consumer group
-                                        ▼                               ▼
-                                  status store ◀──── processing ── worker(s) ── chunk + embed ──▶ Chroma
-                                   (SQLite)          ingested/failed     │                          ▲
-                                        ▲                                ▼                          │
-  GET /documents/{id} ──────────────────┘                documents.ingested / documents.failed      │
-                                                                                                    │
-  LLM agent ── MCP (stdio) ──▶ mcp_server.py: search_documents · read_document · list/get ──────────┘
-  client ── POST /chat (SSE) ──▶ MMR retrieval + Claude / OpenAI
-```
+Uploads go through a FastAPI endpoint. Instead of processing the file right away, the API saves it and puts an event on Kafka. Separate worker processes pick up those events, split each document into chunks, embed them, and store them in a Chroma vector database. You can check on any document's progress while that happens.
 
-## Design
+## How a document moves through the system
 
-- **Asynchronous ingestion.** Uploads return `202 Accepted` with a `doc_id` immediately; embedding happens in workers, so slow PDFs never block the API.
-- **Horizontal scaling.** Workers share a Kafka consumer group; run more of them and Kafka splits the topic's partitions between them. Events are keyed by `doc_id`, so all events for one document stay in order on one partition.
-- **At-least-once, idempotent.** Workers commit their Kafka offset only after a document is stored. A crash mid-document means redelivery, and `ingest_file` deletes the document's previous chunks before writing deterministic chunk ids (`<doc_id>:<n>`), so reprocessing never duplicates chunks.
-- **Failures are data, not crashes.** Unreadable, empty or unsupported files are marked `failed` with the error and published to `documents.failed`; the worker keeps consuming.
-- **Idempotent producer.** The Kafka producer uses `enable.idempotence` and `acks=all`. If the broker is down, the upload returns `503` and the document is marked failed rather than silently lost.
+1. A client uploads a PDF, Word or text file to `POST /documents`. The API saves it, marks it as queued, publishes a `documents.uploaded` event to Kafka, and immediately returns a `doc_id`.
+2. A worker reads the event, marks the document as processing, then chunks and embeds it into Chroma.
+3. When it finishes, the worker marks the document as ingested (or failed, with the error) and publishes the result to `documents.ingested` or `documents.failed`.
+4. The document is now searchable through `POST /chat` and through the MCP tools.
+
+## Design decisions
+
+**Uploads don't wait for embedding.** The API answers with 202 Accepted straight away, so a large PDF never ties up a request.
+
+**Workers scale out.** All workers share one Kafka consumer group, so starting more of them spreads the work across the topic's partitions. Events are keyed by `doc_id`, which keeps everything about one document in order on a single partition.
+
+**Reprocessing is safe.** A worker only commits its Kafka offset after a document is stored. If it crashes halfway, the event is delivered again. To make that harmless, each document's chunks get fixed ids (`doc_id:0`, `doc_id:1` and so on) and any old chunks are deleted first, so a second pass replaces the document instead of duplicating it.
+
+**Bad files don't stop the worker.** An empty, unreadable or unsupported file is marked as failed with the reason and sent to the failed topic, and the worker moves on to the next event.
+
+**Nothing gets lost quietly.** The Kafka producer runs with idempotence on and waits for all replicas to acknowledge. If Kafka is down, the upload returns 503 and the document is marked as failed rather than disappearing.
 
 ## MCP tools
 
+The MCP server lets an LLM agent work with the ingested documents directly.
+
 | Tool | What it does |
 |------|-------------|
-| `search_documents(query, k, doc_id?)` | MMR semantic search; returns passages with source file, `doc_id` and chunk index for citation |
-| `list_documents(status?)` | Uploaded documents and their ingestion status |
-| `get_document(doc_id)` | Status, chunk count and error for one document |
-| `read_document(doc_id)` | The document's ingested chunks in order |
+| `search_documents(query, k, doc_id)` | Semantic search, returning passages with the source file, doc_id and chunk number so the agent can cite them |
+| `list_documents(status)` | Lists uploaded documents and their status |
+| `get_document(doc_id)` | Status, chunk count and any error for one document |
+| `read_document(doc_id)` | All of a document's chunks in order |
 
-Add it to an MCP client, e.g. Claude Desktop's `claude_desktop_config.json`:
+To use it from an MCP client, point the client at `mcp_server.py`. For example, in a desktop client's config file:
 
 ```json
 {
@@ -50,30 +50,40 @@ Add it to an MCP client, e.g. Claude Desktop's `claude_desktop_config.json`:
 
 ## API
 
-| Endpoint | Purpose |
+| Endpoint | What it does |
 |----------|---------|
-| `POST /documents` | Upload a `.pdf`, `.docx` or `.txt` (multipart); returns `202` with `doc_id` |
-| `GET /documents/{doc_id}` | `queued` → `processing` → `ingested` / `failed`, with chunk count or error |
-| `GET /documents?status=` | All documents and their status |
-| `POST /chat` | Streams an answer (Server-Sent Events) using MMR retrieval + Claude or OpenAI |
-| `GET /sources` | Source files present in the vector store |
-| `POST /ingest` | Batch path: synchronously ingest everything in `documents/` |
+| `POST /documents` | Upload a .pdf, .docx or .txt file. Returns 202 and a doc_id |
+| `GET /documents/{doc_id}` | Status of one document: queued, processing, ingested or failed |
+| `GET /documents` | Every document and its status, optionally filtered by status |
+| `POST /chat` | Streams an answer using retrieval over the documents, with OpenAI or Claude |
+| `GET /sources` | Source files that are in the vector store |
+| `POST /ingest` | Older batch mode that ingests everything in the documents folder in one go |
 
-## Run it
+## Running it
 
 ```bash
-python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
+python -m venv venv
+source venv/bin/activate        # on Windows: venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env                                # add ANTHROPIC_API_KEY / OPENAI_API_KEY for /chat
+cp .env.example .env            # add OpenAI or Anthropic keys if you want to use /chat
+```
 
-docker compose up -d                 # single-node Kafka (KRaft) on localhost:9092
-python worker.py                     # in one terminal (start more for parallelism)
-uvicorn api:app --port 8000          # in another
+Start Kafka (a single local broker in Docker), then a worker and the API in separate terminals:
 
+```bash
+docker compose up -d
+python worker.py
+uvicorn api:app --port 8000
+```
+
+Upload a file and check on it:
+
+```bash
 curl -F "file=@report.pdf" http://localhost:8000/documents
 curl http://localhost:8000/documents/<doc_id>
-python mcp_server.py                 # or let your MCP client launch it
 ```
+
+Run `python mcp_server.py` to start the MCP server yourself, or let your MCP client start it.
 
 ## Tests
 
@@ -81,8 +91,8 @@ python mcp_server.py                 # or let your MCP client launch it
 pytest
 ```
 
-The suite runs offline: Kafka is replaced by a recording publisher and embeddings by a deterministic fake. It covers the worker's success and failure paths, redelivery idempotency, upload validation, queue outage (`503`), the upload → worker flow through the real FastAPI app, and every MCP tool.
+The tests don't need Kafka or a downloaded model. Kafka is replaced with a stand-in that records what was published, and embeddings with a small deterministic fake. They cover a successful ingest, a failed one, reprocessing the same event twice, upload validation, what happens when Kafka is unreachable, the full path from upload through the worker, and each MCP tool. I also ran the whole thing end to end against a real Kafka broker in Docker.
 
-## Stack
+## Built with
 
-Python · FastAPI · Kafka (confluent-kafka) · MCP (Python SDK) · Chroma · sentence-transformers · LangChain · Claude API · OpenAI API · SQLite · Docker · pytest
+Python, FastAPI, Kafka (confluent-kafka), the MCP Python SDK, Chroma, sentence-transformers, LangChain, the Anthropic and OpenAI APIs, SQLite, Docker and pytest.

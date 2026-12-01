@@ -6,7 +6,7 @@ Tools:
   get_document      status and chunk count for one document
   read_document     the full ingested text of one document, in chunk order
 
-Run over stdio (for Claude Desktop, Claude Code and other MCP clients):
+Run over stdio (any MCP client can launch it this way):
     python mcp_server.py
 """
 
