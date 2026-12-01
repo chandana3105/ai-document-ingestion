@@ -30,3 +30,7 @@ Thumbs.db
 .vscode/
 .idea/
 documents/
+
+# Ingestion status DB
+ingestion_status.sqlite
+.pytest_cache/

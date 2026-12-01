@@ -1,13 +1,12 @@
 import os
-import fitz
-import docx
-from dotenv import load_dotenv
-from tqdm import tqdm
 
+import docx
+import fitz
+from dotenv import load_dotenv
+from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_chroma import Chroma
+from tqdm import tqdm
 
 from config import settings
 
@@ -18,7 +17,7 @@ def read_pdf(file_path: str) -> tuple[str, dict]:
     pages = []
     with fitz.open(file_path) as pdf:
         page_count = len(pdf)
-        for page_num, page in enumerate(pdf, start=1):
+        for page in pdf:
             pages.append(page.get_text())
     return "\n\n".join(pages), {"page_count": page_count}
 
@@ -40,32 +39,72 @@ READERS = {
     ".txt": read_txt,
 }
 
+_embeddings = None
+
+
+def get_embeddings():
+    """Load the embedding model once per process (it is slow to load)."""
+    global _embeddings
+    if _embeddings is None:
+        from langchain_huggingface import HuggingFaceEmbeddings
+        _embeddings = HuggingFaceEmbeddings(model_name=settings.embedding_model)
+    return _embeddings
+
+
+def get_store() -> Chroma:
+    return Chroma(persist_directory=settings.vector_db_dir, embedding_function=get_embeddings())
+
+
+def _splitter() -> RecursiveCharacterTextSplitter:
+    return RecursiveCharacterTextSplitter(
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+    )
+
+
+def load_file(file_path: str, extra_metadata: dict | None = None) -> Document:
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in READERS:
+        raise ValueError(f"Unsupported file type '{ext}'. Supported: {', '.join(READERS)}")
+    text, meta = READERS[ext](file_path)
+    if not text.strip():
+        raise ValueError(f"No extractable text in {os.path.basename(file_path)}")
+    return Document(
+        page_content=text,
+        metadata={"source": os.path.basename(file_path), "path": file_path, **meta, **(extra_metadata or {})},
+    )
+
+
+def ingest_file(file_path: str, doc_id: str, store: Chroma | None = None) -> int:
+    """Chunk, embed and store one file. Returns the number of chunks.
+
+    Chunk ids are derived from ``doc_id``, and any earlier chunks for the same
+    document are deleted first, so re-processing an event (Kafka delivers at
+    least once) replaces the document instead of duplicating it.
+    """
+    store = store or get_store()
+    document = load_file(file_path, {"doc_id": doc_id})
+    chunks = _splitter().split_documents([document])
+    for i, chunk in enumerate(chunks):
+        chunk.metadata["chunk_index"] = i
+
+    existing = store.get(where={"doc_id": doc_id})
+    if existing["ids"]:
+        store.delete(ids=existing["ids"])
+    store.add_documents(chunks, ids=[f"{doc_id}:{i}" for i in range(len(chunks))])
+    return len(chunks)
+
 
 def load_documents() -> list[Document]:
-    documents = []
     files = [
         f for f in os.listdir(settings.documents_dir)
         if os.path.splitext(f)[1].lower() in READERS
     ]
-
-    if not files:
-        return documents
-
-    for filename in tqdm(files, desc="Loading documents"):
-        ext = os.path.splitext(filename)[1].lower()
-        file_path = os.path.join(settings.documents_dir, filename)
-        text, extra_meta = READERS[ext](file_path)
-        documents.append(
-            Document(
-                page_content=text,
-                metadata={"source": filename, "path": file_path, **extra_meta},
-            )
-        )
-
-    return documents
+    return [load_file(os.path.join(settings.documents_dir, f)) for f in tqdm(files, desc="Loading documents")]
 
 
 def ingest(documents_dir: str | None = None) -> int:
+    """Bulk-ingest every supported file in a directory (the batch path)."""
     if documents_dir:
         settings.documents_dir = documents_dir
 
@@ -77,23 +116,15 @@ def ingest(documents_dir: str | None = None) -> int:
         return 0
 
     print(f"Splitting {len(documents)} document(s) into chunks...")
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=settings.chunk_size,
-        chunk_overlap=settings.chunk_overlap,
-    )
-    chunks = splitter.split_documents(documents)
+    chunks = _splitter().split_documents(documents)
     print(f"  Created {len(chunks)} chunks.")
 
     print("Embedding and storing chunks...")
-    embeddings = HuggingFaceEmbeddings(model_name=settings.embedding_model)
-
-    with tqdm(total=len(chunks), desc="Embedding") as pbar:
-        Chroma.from_documents(
-            documents=chunks,
-            embedding=embeddings,
-            persist_directory=settings.vector_db_dir,
-        )
-        pbar.update(len(chunks))
+    Chroma.from_documents(
+        documents=chunks,
+        embedding=get_embeddings(),
+        persist_directory=settings.vector_db_dir,
+    )
 
     print(f"Done. Vector DB saved to '{settings.vector_db_dir}'.")
     return len(chunks)

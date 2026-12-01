@@ -6,10 +6,10 @@ from typing import Generator
 import anthropic
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_openai import ChatOpenAI
 
 from config import settings
+from ingest import get_store
 
 load_dotenv()
 
@@ -24,12 +24,8 @@ CONTEXT_TEMPLATE = "Source: {source}\n{content}"
 
 
 class SearchEngine:
-    def __init__(self):
-        embeddings = HuggingFaceEmbeddings(model_name=settings.embedding_model)
-        self._store = Chroma(
-            persist_directory=settings.vector_db_dir,
-            embedding_function=embeddings,
-        )
+    def __init__(self, store: Chroma | None = None):
+        self._store = store or get_store()
 
     def retrieve(self, query: str, k: int | None = None) -> list[tuple]:
         k = k or settings.retrieval_k

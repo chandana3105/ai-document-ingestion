@@ -1,4 +1,4 @@
-anthropic>=0.102.0
+﻿anthropic>=0.102.0
 openai>=2.32.0
 langchain-core>=1.4.7
 langchain-chroma>=1.1.0
@@ -14,3 +14,7 @@ fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 tqdm>=4.67.0
 pydantic-settings>=2.6.0
+confluent-kafka>=2.6.0
+mcp>=2.3.0
+python-multipart>=0.0.9
+pytest>=8.0.0
